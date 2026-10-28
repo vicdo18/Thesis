@@ -1,0 +1,24 @@
+--- a/bike_sharing_sim_mod/core/Bike-sharing-simulator-v4_AK.py	2026-10-28 13:32:09.313343985 +0200
++++ b/bike_sharing_sim_mod/core/Bike-sharing-simulator-v4_AK.py	2026-10-28 15:37:02.602951289 +0200
+@@ -550,15 +550,17 @@
+                 origin_station['bikes'] -= 1
+                 
+                 # Record demand for this station
+-                origin_station['demand_history'].append(1)
++                # FIX 6: count departures for this hour; one entry per HOUR is appended below
++                # (was: one entry of 1 per trip, so predict_demand read trips as hours)
++                origin_station['departures_this_hour'] = origin_station.get('departures_this_hour', 0) + 1
+                 
+                 # Add trip to in-progress trips
+                 self.trips_in_progress.append(trip)
+         
+-        # For stations with no demand this hour, still record it
++        # FIX 6: append exactly one value per station per hour: the number of departures
++        # (0 for stations with no departures), so demand_history is an hourly series
+         for station in self.stations:
+-            if len(station['demand_history']) < (self.day - 1) * 24 + self.current_hour + 1:
+-                station['demand_history'].append(0)
++            station['demand_history'].append(station.pop('departures_this_hour', 0))
+     
+     def process_completed_trips(self):
+         """Process trips that have been completed in the current time step"""
