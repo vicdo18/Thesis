@@ -40,6 +40,11 @@ class BikeSimulator:
         # Verbose console output (e.g. 'out of money' messages). Off by default:
         # printing has no effect on results, it only floods the terminal.
         self.verbose = self.preferences.get('environment', {}).get('verbose', False)
+        
+        # Riding speed in metres per minute (250 = 15 km/h). Trip durations are distance / speed.
+        # If it is missing from options.json, the original formula (12 minutes per grid unit) is used.
+        self.speed_m_per_min = self.preferences['trips'].get('speed_m_per_min')
+        self.trip_meters_per_unit = self.preferences['users'].get('meters_per_unit', 133)
 
         with open(grid_file) as f:
             self.grid_size=len(json.load(f))
@@ -229,6 +234,15 @@ class BikeSimulator:
     def _rng(self, stream, station_id):
         """Random generator for one stream, at one station, in the current simulated hour."""
         return np.random.default_rng([self.seed, self.day, self.current_hour, stream, station_id])
+    def _ride_minutes(self, dist):
+        """Riding time in minutes for a distance in grid units."""
+        if self.speed_m_per_min:
+            return dist * self.trip_meters_per_unit / self.speed_m_per_min
+        return dist * 0.2 * 60  # original BikeSim formula: 1 hour per 5 grid units
+
+    def started_trips(self):
+        """Every trip that has started: completed ones plus those still riding."""
+        return self.completed_trips + self.trips_in_progress
     def predict_demand(self, station, hour):
         """Predict future demand for a station based on historical data"""
         history_hours=72
@@ -584,8 +598,8 @@ class BikeSimulator:
                     final_dist = self.distance(origin_station, final_dest_station)
                     # Keep the original price (don't charge extra for redirection)
                 
-                # Trip duration depends on distance (1 hour per 5 distance units)
-                duration = int(final_dist * 0.2 * 60) + int(u_duration * 11) - 5  # Duration in minutes (-5..+5 noise)
+                # Trip duration: riding time for the distance, plus -2..+2 minutes of noise
+                duration = max(1, int(round(self._ride_minutes(final_dist))) + int(u_duration * 5) - 2)
                 
                 trip = {
                     'origin': origin_idx,
@@ -618,8 +632,10 @@ class BikeSimulator:
     
     def process_completed_trips(self):
         """Process trips that have been completed in the current time step"""
-        current_time = self.day * 24 * 60 + self.current_hour * 60
-        #print(current_time)
+        # FIX 8: same clock as trip['start_time'] (day 1 starts at minute 0), taken at the END of
+        # the current hour. (Was: self.day * 24 * 60 + ..., i.e. one day ahead, so every trip
+        # finished in the same hour it started, whatever its duration.)
+        current_time = (self.day - 1) * 24 * 60 + (self.current_hour + 1) * 60        #print(current_time)
         
         # Find completed trips
         remaining_trips = []
@@ -655,7 +671,7 @@ class BikeSimulator:
                         # Modify trip to go to nearest available station
                         trip['final_destination'] = nearest_station_idx
                         trip['distance'] += min_dist
-                        trip['duration'] += int(min_dist * 0.2 * 60)
+                        trip['duration'] += int(round(self._ride_minutes(min_dist)))
                         remaining_trips.append(trip)
                     else:
                         # No space anywhere, create overflow bikes (simulation edge case)
@@ -729,7 +745,7 @@ class BikeSimulator:
         avg_bikes_per_station = sum(station['bikes'] for station in self.stations) / len(self.stations)
         
         # Find trips that were completed or started this hour
-        current_hour_trips = [trip for trip in self.completed_trips if 
+        current_hour_trips = [trip for trip in self.started_trips() if 
                              (self.day - 1) * 24 + self.current_hour == trip['start_time'] // 60]
 
         #print('current hour trips', len(current_hour_trips))
@@ -774,7 +790,7 @@ class BikeSimulator:
         
         # Record daily metrics at end of day
         if self.current_hour == 23:
-            daily_trips = [trip for trip in self.completed_trips if (self.day - 1) * 24 <= trip['start_time'] // 60 < self.day * 24]
+            daily_trips = [trip for trip in self.started_trips() if (self.day - 1) * 24 <= trip['start_time'] // 60 < self.day * 24]
             redirected_daily = sum(1 for trip in daily_trips if trip['redirected'])
             
             daily_data = {
@@ -1008,13 +1024,13 @@ class BikeSimulator:
 
     def analyze_incentive_effectiveness(self):
         """Analyze the effectiveness of incentives by user category"""
-        if not self.completed_trips:
+        if not self.started_trips():
             print("No completed trips to analyze. Run the simulation first.")
             return
         
         # Group trips by user category
         trips_by_category = {1: [], 2: [], 3: []}
-        for trip in self.completed_trips:
+        for trip in self.started_trips():
             category = trip.get('user_category', 1)  # Default to category 1 if missing
             trips_by_category[category].append(trip)
         
@@ -1035,9 +1051,9 @@ class BikeSimulator:
             }
         
         # Calculate overall statistics
-        total_trips = len(self.completed_trips)
-        redirected_trips = sum(1 for trip in self.completed_trips if trip.get('redirected', False))
-        total_incentives = sum(trip.get('incentive', 0) for trip in self.completed_trips)
+        total_trips = len(self.started_trips())
+        redirected_trips = sum(1 for trip in self.started_trips() if trip.get('redirected', False))
+        total_incentives = sum(trip.get('incentive', 0) for trip in self.started_trips())
         
         overall_stats = {
             'total_trips': total_trips,
@@ -1136,13 +1152,13 @@ class BikeSimulator:
         
     def analyze_user_categories(self):
         """Analyze the behavior and impact of different user categories"""
-        if not self.completed_trips:
-            print("No completed trips to analyze. Run the simulation first.")
+        if not self.started_trips():
+            print("No started trips to analyze. Run the simulation first.")
             return
             
         # Group trips by category
         categories = {1: [], 2: [], 3: []}
-        for trip in self.completed_trips:
+        for trip in self.started_trips():
             cat = trip.get('user_category', 1)
             categories[cat].append(trip)
             
@@ -1232,8 +1248,8 @@ class BikeSimulator:
 
     def plot_game_theory_analysis(self):
         """Plot game theory analysis of station strategies"""
-        if not self.completed_trips:
-            print("No completed trips to analyze. Run the simulation first.")
+        if not self.started_trips():
+            print("No started trips to analyze. Run the simulation first.")
             return
             
         # Get strategy performance data

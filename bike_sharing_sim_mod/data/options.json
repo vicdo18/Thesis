@@ -6,9 +6,10 @@
         "morning_peak":[7,11],
         "evening_peak":[16,20]
     },
-    "trips": {
+       "trips": {
         "base_price": 2.0,
-        "price_per_km": 0.1
+        "price_per_km": 0.1,
+        "speed_m_per_min": 250
     },
     "demand": {
         "base_demand": 15

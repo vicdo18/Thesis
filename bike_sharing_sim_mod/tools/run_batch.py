@@ -1,17 +1,18 @@
 """
-Multi-seed batch runner for the simple-vs-realistic comparison.
+Multi-seed batch runner for the user-model comparison (simple vs utility vs realistic).
 
 Runs every combination of  seed x user model x strategy  (plus optional
 scenario settings such as rain), each as an independent simulation, and writes
-ONE summary row per run to a CSV. Then prints mean and 95% confidence interval
-per (user model, strategy).
+ONE summary row per run to a CSV. Then prints, separately for every experiment condition (rain, overrides, days):
+mean and t-based 95% confidence interval per (user model, strategy), paired per-seed
+differences (model minus simple, strategy minus none) and rank stability.
 
 Nothing in data/options.json is modified: each run gets its own temporary
 copy of the options with the requested settings.
 
 Usage (from the simulator_v4 folder):
 
-    python bike_sharing_sim_mod/tools/run_batch.py                       # 50 seeds, both models, all strategies
+    python bike_sharing_sim_mod/tools/run_batch.py                       # 50 seeds, all three models, all strategies
     python bike_sharing_sim_mod/tools/run_batch.py --seeds 5             # quick test
     python bike_sharing_sim_mod/tools/run_batch.py --rain true --out outputs/batch/rain.csv
     python bike_sharing_sim_mod/tools/run_batch.py --set users.urgency_prob=0.5 --out outputs/batch/urgency05.csv
@@ -37,8 +38,8 @@ import numpy as np
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))  # bike_sharing_sim_mod/
 SIM_FILE = os.path.join(ROOT, 'core', 'Bike-sharing-simulator-v4_AK.py')
 OPTIONS_FILE = os.path.join(ROOT, 'data', 'options.json')
-GRID_FILE = 'data/population_density_250000_50.json'
-STATION_FILE = 'data/bike_stations_250000_50.json'
+GRID_FILE = os.path.join(ROOT, 'data', 'population_density_250000_50.json')
+STATION_FILE = os.path.join(ROOT, 'data', 'bike_stations_250000_50.json')
 STRATEGIES = ['none', 'conservative', 'adaptive', 'aggressive', 'dynamic', 'static']
 
 FIELDS = ['seed', 'user_model', 'strategy', 'is_raining', 'overrides', 'days',
@@ -128,49 +129,111 @@ def _key(row):
             str(row['is_raining']).lower() == 'true', row['overrides'], int(row['days']))
 
 
+CONDITION = ['is_raining', 'overrides', 'days']          # one experiment condition = one combination of these
+METRICS = ['redirect_rate', 'avg_incentive', 'total_incentives', 'mean_imbalance', 'bike_shortages']
+PAIRED_METRICS = ['redirect_rate', 'mean_imbalance', 'bike_shortages']
+
+
+def mean_ci(values, level=0.95):
+    """Mean and half-width of a t-based confidence interval (exact for small samples)."""
+    from scipy import stats
+    values = np.asarray(values, dtype=float)
+    n = len(values)
+    if n < 2:
+        return float(values.mean()) if n else float('nan'), 0.0
+    half = stats.t.ppf(0.5 + level / 2, n - 1) * values.std(ddof=1) / math.sqrt(n)
+    return float(values.mean()), float(half)
+
+
+def _condition_label(cond):
+    rain, overrides, days = cond
+    return f"rain={rain}, overrides={overrides or 'none'}, days={days}"
+
+
 def summarize(csv_path):
-    """Print mean and 95% CI per (user model, strategy) for the main metrics."""
+    """Per experiment condition: mean and t-based 95% CI per (user model, strategy), paired per-seed
+    differences (model vs simple, strategy vs none) and rank stability."""
     import pandas as pd
     df = pd.read_csv(csv_path)
-    metrics = ['redirect_rate', 'avg_incentive', 'total_incentives', 'mean_imbalance', 'bike_shortages']
-    rows = []
-    for (model, strategy), g in df.groupby(['user_model', 'strategy']):
-        row = {'user_model': model, 'strategy': strategy, 'n_seeds': len(g)}
-        for m in metrics:
-            mean, sd = g[m].mean(), g[m].std(ddof=1) if len(g) > 1 else 0.0
-            half = 1.96 * sd / math.sqrt(len(g)) if len(g) > 1 else 0.0
-            row[m] = mean
-            row[m + '_ci95'] = half
-        rows.append(row)
-    out = pd.DataFrame(rows)
+    df['overrides'] = df['overrides'].fillna('').astype(str)
     order = {s: i for i, s in enumerate(STRATEGIES)}
-    out = out.sort_values(['user_model', 'strategy'], key=lambda c: c.map(order) if c.name == 'strategy' else c)
+    summary_rows, paired_rows = [], []
 
-    print('\n=== Mean (± 95% CI) across seeds ===')
-    for _, r in out.iterrows():
-        print(f"{r.user_model:9s} {r.strategy:12s} n={int(r.n_seeds):3d} | "
-              f"redirect {100*r.redirect_rate:5.1f}% ±{100*r.redirect_rate_ci95:4.1f} | "
-              f"avg €{r.avg_incentive:4.2f} ±{r.avg_incentive_ci95:4.2f} | "
-              f"paid €{r.total_incentives:7.0f} ±{r.total_incentives_ci95:5.0f} | "
-              f"imbalance {r.mean_imbalance:5.3f} ±{r.mean_imbalance_ci95:5.3f} | "
-              f"shortages {r.bike_shortages:6.0f} ±{r.bike_shortages_ci95:4.0f}")
+    for cond, cdf in df.groupby(CONDITION):
+        label = _condition_label(cond)
+        cond_cols = dict(zip(CONDITION, cond))
+
+        # 1. Mean and 95% CI per model and strategy
+        print(f'\n=== Mean (± 95% t-interval) across seeds | {label} ===')
+        groups = sorted(cdf.groupby(['user_model', 'strategy']), key=lambda kv: (kv[0][0], order.get(kv[0][1], 99)))
+        for (model, strategy), g in groups:
+            row = {**cond_cols, 'user_model': model, 'strategy': strategy, 'n_seeds': len(g)}
+            for m in METRICS:
+                row[m], row[m + '_ci95'] = mean_ci(g[m])
+            summary_rows.append(row)
+            print(f"{model:9s} {strategy:12s} n={len(g):3d} | "
+                  f"redirect {100*row['redirect_rate']:5.1f}% ±{100*row['redirect_rate_ci95']:4.1f} | "
+                  f"avg €{row['avg_incentive']:4.2f} ±{row['avg_incentive_ci95']:4.2f} | "
+                  f"paid €{row['total_incentives']:7.0f} ±{row['total_incentives_ci95']:5.0f} | "
+                  f"imbalance {row['mean_imbalance']:5.3f} ±{row['mean_imbalance_ci95']:5.3f} | "
+                  f"shortages {row['bike_shortages']:6.0f} ±{row['bike_shortages_ci95']:4.0f}")
+
+        # 2. Paired differences. Every run with the same seed sees the same riders (common random
+        #    numbers), so the per-seed difference isolates the effect of the model or the strategy.
+        def paired(a, b, by, comparison, group_col, group_val):
+            merged = a.merge(b, on='seed', suffixes=('_a', '_b'))
+            if len(merged) == 0:
+                return
+            row = {**cond_cols, 'comparison': comparison, group_col: group_val, 'n_pairs': len(merged)}
+            for m in PAIRED_METRICS:
+                row[m + '_diff'], row[m + '_diff_ci95'] = mean_ci(merged[m + '_a'] - merged[m + '_b'])
+            paired_rows.append(row)
+            print(f"{comparison:24s} {group_val:12s} n={len(merged):3d} | "
+                  f"redirect {100*row['redirect_rate_diff']:+5.1f} ±{100*row['redirect_rate_diff_ci95']:4.1f} pts | "
+                  f"imbalance {row['mean_imbalance_diff']:+6.3f} ±{row['mean_imbalance_diff_ci95']:5.3f} | "
+                  f"shortages {row['bike_shortages_diff']:+6.1f} ±{row['bike_shortages_diff_ci95']:5.1f}")
+
+        cols = ['seed'] + PAIRED_METRICS
+        models = sorted(cdf.user_model.unique())
+        if 'simple' in models and len(models) > 1:
+            print(f'\n--- Paired per-seed difference: model minus simple (± 95% t-interval) | {label} ---')
+            for model in [m for m in models if m != 'simple']:
+                for strategy in sorted(cdf.strategy.unique(), key=lambda s: order.get(s, 99)):
+                    if strategy == 'none':
+                        continue
+                    a = cdf[(cdf.user_model == model) & (cdf.strategy == strategy)][cols]
+                    b = cdf[(cdf.user_model == 'simple') & (cdf.strategy == strategy)][cols]
+                    paired(a, b, 'seed', f'{model} - simple', 'strategy', strategy)
+        if 'none' in cdf.strategy.unique():
+            print(f'\n--- Paired per-seed difference: strategy minus none (effect of offering incentives) | {label} ---')
+            for model in models:
+                b = cdf[(cdf.user_model == model) & (cdf.strategy == 'none')][cols]
+                for strategy in sorted(cdf.strategy.unique(), key=lambda s: order.get(s, 99)):
+                    if strategy == 'none':
+                        continue
+                    a = cdf[(cdf.user_model == model) & (cdf.strategy == strategy)][cols]
+                    paired(a, b, 'seed', f'{model}: strategy - none', 'strategy', strategy)
+
+        # 3. How often does each strategy rank first by redirect rate, per model?
+        print(f'\n--- Rank stability: share of seeds where each strategy has the highest redirect rate | {label} ---')
+        inc = cdf[cdf.strategy != 'none']
+        for model, g in inc.groupby('user_model'):
+            winners = g.loc[g.groupby('seed')['redirect_rate'].idxmax(), 'strategy'].value_counts(normalize=True)
+            print(f"{model:9s} " + ', '.join(f"{s} {100*p:.0f}%" for s, p in winners.items()))
+
     summary_path = csv_path.replace('.csv', '_summary.csv')
-    out.to_csv(summary_path, index=False)
-    print(f'\nSummary saved to {summary_path}')
-
-    # How often does each strategy rank first by redirect rate, per model?
-    print('\n=== Rank stability: share of seeds where each strategy has the highest redirect rate ===')
-    inc = df[df.strategy != 'none']
-    for model, g in inc.groupby('user_model'):
-        winners = g.loc[g.groupby('seed')['redirect_rate'].idxmax(), 'strategy'].value_counts(normalize=True)
-        print(f"{model:9s} " + ', '.join(f"{s} {100*p:.0f}%" for s, p in winners.items()))
+    pd.DataFrame(summary_rows).to_csv(summary_path, index=False)
+    paired_path = csv_path.replace('.csv', '_paired.csv')
+    pd.DataFrame(paired_rows).to_csv(paired_path, index=False)
+    print(f'\nSummary saved to {summary_path}\nPaired differences saved to {paired_path}')
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--seeds', type=int, default=50, help='number of seeds (seeds 1..N); default 50')
     ap.add_argument('--first-seed', type=int, default=1)
-    ap.add_argument('--models', nargs='+', default=['simple', 'realistic'])
+    ap.add_argument('--models', nargs='+', default=['simple', 'utility', 'realistic'],
+                    help='user models to run; default: all three (realistic = XGBoost, the slowest)')
     ap.add_argument('--strategies', nargs='+', default=STRATEGIES)
     ap.add_argument('--rain', choices=['true', 'false'], default='false')
     ap.add_argument('--days', type=int, default=5, help='simulated days per run (simulator default: 5)')
