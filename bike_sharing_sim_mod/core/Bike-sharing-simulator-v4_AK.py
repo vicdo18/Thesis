@@ -30,6 +30,12 @@ class BikeSimulator:
         random.seed(self.seed)
         np.random.seed(self.seed)
         print(f"[Simulator] Random seed set to {self.seed} — this run is deterministic.")
+        # Common random numbers: every random draw made while the simulation runs comes from a
+        # stream keyed by (seed, day, hour, stream, station). The k-th trip request at a station
+        # in a given hour therefore gets the same demand, destination, rider draws and urgency
+        # under every user model and strategy, so model comparisons are paired. Station set-up
+        # in __init__ still uses the global seeded generators, which is identical for all runs.
+        self._prediction_cache = {}
 
         # Verbose console output (e.g. 'out of money' messages). Off by default:
         # printing has no effect on results, it only floods the terminal.
@@ -130,15 +136,26 @@ class BikeSimulator:
                 # --- User model selection ---          
         # 'simple' = original bucket-based logic
         # 'realistic' = context-aware ML decision via RiderBrain
+        # 'utility'   = the same context-aware behavioural model, computed directly from the
+        #               utility function (no ML); weights from data/generate_dataset.py, optionally
+        #               overridden by users.utility_params in options.json (e.g. survey-fitted weights)
         self.user_model = self.preferences['users'].get('user_model', 'simple')
+        if self.user_model not in ('simple', 'realistic', 'utility'):
+            raise ValueError(f"Unknown users.user_model '{self.user_model}' (use simple, realistic or utility)")
 
-        if self.user_model == 'realistic':
-            self.brain = RiderBrain()
+        if self.user_model in ('realistic', 'utility'):
+            if self.user_model == 'realistic':
+                self.brain = RiderBrain()
+            else:
+                from data.generate_dataset import DEFAULT_PARAMS
+                self.utility_params = {**DEFAULT_PARAMS, **self.preferences['users'].get('utility_params', {})}
+                print(f"[Utility model] weights: " + ', '.join(f"{k}={v}" for k, v in self.utility_params.items()
+                                                              if k not in ('rain_prob', 'urgency_prob')))
             self.meters_per_unit = self.preferences['users'].get('meters_per_unit', 133)
             self.is_raining = self.preferences.get('environment', {}).get('is_raining', False)
             self.urgency_prob = self.preferences['users'].get('urgency_prob', 0.3)
             self.debug_realistic = self.preferences.get('environment', {}).get('debug_realistic', False)
-            print(f"[RiderBrain loaded] user_model=realistic, meters_per_unit={self.meters_per_unit}, "
+            print(f"[Context-aware user model] user_model={self.user_model}, meters_per_unit={self.meters_per_unit}, "
                 f"is_raining={self.is_raining}, urgency_prob={self.urgency_prob}")
 
             if self.debug_realistic:
@@ -157,7 +174,6 @@ class BikeSimulator:
                 print(f"[DEBUG] Realistic decisions logged to {debug_path}")
         else:
             print(f"[Simple user model] Using original bucket-based decision logic.")
-
     
     def distance(self, station1, station2):
         """Calculate Euclidean distance between two stations"""
@@ -195,6 +211,24 @@ class BikeSimulator:
 
     
         
+        # Stream ids for the keyed generators (see __init__)
+    _WORLD, _DECISION, _PREDICTION = 0, 1, 2
+
+    def _utility_probability(self, incentive, distance_m, weather_bad, urgency_high):
+        """Acceptance probability straight from the behavioural utility function:
+        U = w_i*ln(1+incentive) - w_d*distance - w_rain*rain - w_urg*urgency - cliff*[distance > cliff_m]
+        P(accept) = Phi(U / sigma), the same rule that generates RiderBrain's training labels."""
+        p = self.utility_params
+        u = (p['incentive_weight'] * math.log1p(incentive)
+             - p['distance_penalty'] * distance_m
+             - p['weather_penalty'] * weather_bad
+             - p['urgency_penalty'] * urgency_high
+             - (p['cliff_penalty'] if distance_m > p['walk_cliff_m'] else 0.0))
+        return 0.5 * (1.0 + math.erf(u / (p['noise_sigma'] * math.sqrt(2.0))))
+
+    def _rng(self, stream, station_id):
+        """Random generator for one stream, at one station, in the current simulated hour."""
+        return np.random.default_rng([self.seed, self.day, self.current_hour, stream, station_id])
     def predict_demand(self, station, hour):
         """Predict future demand for a station based on historical data"""
         history_hours=72
@@ -204,14 +238,25 @@ class BikeSimulator:
             #return self.demand_curve(station, hour)
             return 2
 
-        recent_history = station['demand_history'][-history_hours:]
-        hour_position = hour % 24
-        relevant_hours = [recent_history[i] for i in range(len(recent_history)) if i % 24 == hour_position]
+        key = (self.day, hour, station['id'])
+        if key in self._prediction_cache:
+            return self._prediction_cache[key]
+
+        history = station['demand_history']
+        start = max(0, len(history) - history_hours)
+        # FIX 7: entry i of demand_history is absolute hour i (one entry per hour since day 1, 00:00),
+        # so its hour of day is i % 24. (Was: the position inside the last-72 slice, which only lines
+        # up at 00:00; at hour h it averaged the history of hour 2h instead of hour h from day 4 on.)
+        relevant_hours = [history[i] for i in range(start, len(history)) if i % 24 == hour % 24]
 
         if not relevant_hours:
-            return self.demand_curve(station, hour)
-
-        return np.mean(relevant_hours) * (0.9 + 0.2 * random.random())# Use historical data with some recency bias
+            value = self.demand_curve(station, hour)
+        else:
+            # Same noise as before (0.9-1.1), drawn once per station-hour from a keyed stream
+            noise = self._rng(self._PREDICTION, station['id']).random()
+            value = np.mean(relevant_hours) * (0.9 + 0.2 * noise)
+        self._prediction_cache[key] = value
+        return value
         recent_history = station['demand_history'][-history_hours:]  # Last 3 days
         hour_position = hour % 24
         relevant_hours = [recent_history[i] for i in range(len(recent_history)) if i % 24 == hour_position]
@@ -338,10 +383,15 @@ class BikeSimulator:
             
             idx=station['id']
             
+            # Common random numbers: one stream for the world (demand, destinations, rider draws,
+            # timing) and one for rider decisions, both keyed by seed, day, hour and station
+            world_rng = self._rng(self._WORLD, idx)
+            decision_rng = self._rng(self._DECISION, idx)
+
             #calculate station demand for the current hour
             base_demand = self.demand_curve(station, self.current_hour)
             # Add randomness to demand
-            actual_demand = int(round(base_demand * (0.9 + 0.2 * random.random()),0))
+            actual_demand = int(round(base_demand * (0.9 + 0.2 * world_rng.random()),0))
             station['demand']=actual_demand
             
             station['hourly_shortage_events'][self.current_hour]=0
@@ -351,7 +401,10 @@ class BikeSimulator:
 
             #for each trip request
             for _ in range(actual_demand):
-                #print(_)
+                # Draw every random number this request may need up front, always the same count,
+                # so request k gets the same draws whatever happened to earlier requests
+                u_dest, u_category, u_level, u_duration, u_start = world_rng.random(5)
+                u_accept_simple, u_urgency, u_accept_realistic = decision_rng.random(3)
                 # Select random origin station
                 origin_idx = idx
                 origin_station = station
@@ -395,7 +448,8 @@ class BikeSimulator:
                 weights = [w/total_weight for w in weights]
                 
                 # Select initial destination
-                dest_idx = np.random.choice(candidates, p=weights)
+                cumulative = np.cumsum(weights)
+                dest_idx = candidates[min(int(np.searchsorted(cumulative, u_dest * cumulative[-1], side='right')), len(candidates) - 1)]
                 dest_station = self.stations[dest_idx]
                 
                 # Calculate trip details
@@ -403,11 +457,12 @@ class BikeSimulator:
                 price = self.get_trip_price(dist)
                 
                 # Assign user category
-                user_category = np.random.choice([1, 2, 3], p=self.preferences['users']['category_distribution'])  # Distribution of user types
+                category_cumulative = np.cumsum(self.preferences['users']['category_distribution'])
+                user_category = [1, 2, 3][min(int(np.searchsorted(category_cumulative, u_category * category_cumulative[-1], side='right')), 2)]  # Distribution of user types
                 
                 # Get user's acceptance probability range
                 min_prob, max_prob = self.user_categories[user_category]['acceptance_range']
-                acceptance_probability = min_prob + random.random() * (max_prob - min_prob)
+                acceptance_probability = min_prob + u_level * (max_prob - min_prob)
                 
                                 # Find nearby stations to the selected dest that might offer incentives
                 # nearby stations must have spaces to dock
@@ -465,7 +520,7 @@ class BikeSimulator:
                             accept_probability = min(1.0, acceptance_probability * incentive_attractiveness * 1.5)
                         else:
                             accept_probability = 0
-                        user_accepts = random.random() < accept_probability
+                        user_accepts = u_accept_simple < accept_probability
 
                     else:      #SEAM 
                         # RiderBrain: context-aware decision (raw incentive + distance in meters).
@@ -476,15 +531,21 @@ class BikeSimulator:
                             user_accepts = False
                         else:
                             distance_m = best_incentive['redirect_distance'] * self.meters_per_unit
-                            urgency_high = 1 if random.random() < self.urgency_prob else 0
-                            if self.debug_realistic:
+                            urgency_high = 1 if u_urgency < self.urgency_prob else 0
+                            if self.user_model == 'utility':
+                                prob = self._utility_probability(best_incentive['amount'], distance_m,
+                                                                 int(self.is_raining), urgency_high)
+                            else:
                                 prob = self.brain.accept_probability(
                                     incentive=best_incentive['amount'],
                                     distance=distance_m,
                                     weather_bad=int(self.is_raining),
                                     urgency_high=urgency_high
                                 )
-                                user_accepts = prob > 0.5
+                            # Accept with probability prob, the same rule as the simple model
+                            # (was: accept whenever prob > 0.5, i.e. a deterministic threshold)
+                            user_accepts = u_accept_realistic < prob
+                            if self.debug_realistic:
                                 self.debug_writer.writerow([
                                     self.preferences['strategies']['mode'],
                                     self.current_hour,
@@ -496,13 +557,6 @@ class BikeSimulator:
                                     round(prob, 4),
                                     int(user_accepts)
                                 ])
-                            else:
-                                user_accepts = self.brain.decide(
-                                    incentive=best_incentive['amount'],
-                                    distance=distance_m,
-                                    weather_bad=int(self.is_raining),
-                                    urgency_high=urgency_high
-                                )
 
                     if user_accepts:
                         # User accepts the incentive
@@ -531,7 +585,7 @@ class BikeSimulator:
                     # Keep the original price (don't charge extra for redirection)
                 
                 # Trip duration depends on distance (1 hour per 5 distance units)
-                duration = int(final_dist * 0.2 * 60) + random.randint(-5, 5)  # Duration in minutes
+                duration = int(final_dist * 0.2 * 60) + int(u_duration * 11) - 5  # Duration in minutes (-5..+5 noise)
                 
                 trip = {
                     'origin': origin_idx,
@@ -541,7 +595,7 @@ class BikeSimulator:
                     'price': price,
                     'incentive': applied_incentive,
                     'user_category': user_category,
-                    'start_time': (self.day-1)*24*60 + self.current_hour * 60 + random.randint(0, 59),  # Start time in minutes
+                    'start_time': (self.day-1)*24*60 + self.current_hour * 60 + int(u_start * 60),  # Start time in minutes
                     'duration': duration,
                     'redirected': final_dest_idx != dest_idx  # Flag if trip was redirected
                 }
